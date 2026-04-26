@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const express = require("express");
@@ -9,7 +10,7 @@ function sendPublicFile(response, fileName) {
 }
 
 function createSessionId() {
-  return `SESSION-${Math.random().toString(36).slice(2, 10)}-${Date.now()}`;
+  return crypto.randomBytes(32).toString("hex");
 }
 
 async function createApp() {
@@ -27,6 +28,25 @@ async function createApp() {
   app.use(cookieParser());
   app.use("/css", express.static(path.join(__dirname, "..", "public", "css")));
   app.use("/js", express.static(path.join(__dirname, "..", "public", "js")));
+
+  function requireSameOrigin(request, response, next) {
+    if (!["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
+      next();
+      return;
+    }
+
+    const origin = request.get("origin");
+    const host = request.get("host");
+
+    if (origin && origin !== `http://${host}`) {
+      response.status(403).json({ error: "Invalid request origin." });
+      return;
+    }
+
+    next();
+  }
+
+  app.use(requireSameOrigin);
 
   app.use(async (request, response, next) => {
     const sessionId = request.cookies.sid;
@@ -74,6 +94,15 @@ async function createApp() {
     next();
   }
 
+  function requireAdmin(request, response, next) {
+    if (!request.currentUser || request.currentUser.role !== "admin") {
+      response.status(403).json({ error: "Admin access required." });
+      return;
+    }
+
+    next();
+  }
+
   app.get("/", (_request, response) => sendPublicFile(response, "index.html"));
   app.get("/login", (_request, response) => sendPublicFile(response, "login.html"));
   app.get("/notes", (_request, response) => sendPublicFile(response, "notes.html"));
@@ -88,28 +117,35 @@ async function createApp() {
     const username = String(request.body.username || "");
     const password = String(request.body.password || "");
 
-    const query = `
-      SELECT id, username, role, display_name
-      FROM users
-      WHERE username = '${username}' AND password = '${password}'
-    `;
-    const user = await db.get(query);
+    const user = await db.get(
+      `
+        SELECT id, username, role, display_name
+        FROM users
+        WHERE username = ? AND password = ?
+      `,
+      [username, password]
+    );
 
     if (!user) {
       response.status(401).json({ error: "Invalid username or password." });
       return;
     }
 
-    const sessionId = request.cookies.sid || createSessionId();
+    if (request.cookies.sid) {
+      await db.run("DELETE FROM sessions WHERE id = ?", [request.cookies.sid]);
+    }
 
-    await db.run("DELETE FROM sessions WHERE id = ?", [sessionId]);
+    const sessionId = createSessionId();
+
     await db.run(
       "INSERT INTO sessions (id, user_id, created_at) VALUES (?, ?, ?)",
       [sessionId, user.id, new Date().toISOString()]
     );
 
     response.cookie("sid", sessionId, {
-      path: "/"
+      path: "/",
+      httpOnly: true,
+      sameSite: "lax"
     });
 
     response.json({
@@ -133,30 +169,33 @@ async function createApp() {
   });
 
   app.get("/api/notes", requireAuth, async (request, response) => {
-    const ownerId = request.query.ownerId || request.currentUser.id;
-    const search = request.query.search || "";
+    const ownerId = request.currentUser.id;
+    const search = String(request.query.search || "");
 
-    const notes = await db.all(`
-      SELECT
-        notes.id,
-        notes.owner_id AS ownerId,
-        users.username AS ownerUsername,
-        notes.title,
-        notes.body,
-        notes.pinned,
-        notes.created_at AS createdAt
-      FROM notes
-      JOIN users ON users.id = notes.owner_id
-      WHERE notes.owner_id = ${ownerId}
-        AND (notes.title LIKE '%${search}%' OR notes.body LIKE '%${search}%')
-      ORDER BY notes.pinned DESC, notes.id DESC
-    `);
+    const notes = await db.all(
+      `
+        SELECT
+          notes.id,
+          notes.owner_id AS ownerId,
+          users.username AS ownerUsername,
+          notes.title,
+          notes.body,
+          notes.pinned,
+          notes.created_at AS createdAt
+        FROM notes
+        JOIN users ON users.id = notes.owner_id
+        WHERE notes.owner_id = ?
+          AND (notes.title LIKE ? OR notes.body LIKE ?)
+        ORDER BY notes.pinned DESC, notes.id DESC
+      `,
+      [ownerId, `%${search}%`, `%${search}%`]
+    );
 
     response.json({ notes });
   });
 
   app.post("/api/notes", requireAuth, async (request, response) => {
-    const ownerId = Number(request.body.ownerId || request.currentUser.id);
+    const ownerId = request.currentUser.id;
     const title = String(request.body.title || "");
     const body = String(request.body.body || "");
     const pinned = request.body.pinned ? 1 : 0;
@@ -173,7 +212,7 @@ async function createApp() {
   });
 
   app.get("/api/settings", requireAuth, async (request, response) => {
-    const userId = Number(request.query.userId || request.currentUser.id);
+    const userId = request.currentUser.id;
 
     const settings = await db.get(
       `
@@ -196,13 +235,17 @@ async function createApp() {
   });
 
   app.post("/api/settings", requireAuth, async (request, response) => {
-    const userId = Number(request.body.userId || request.currentUser.id);
+    const userId = request.currentUser.id;
     const displayName = String(request.body.displayName || "");
     const statusMessage = String(request.body.statusMessage || "");
     const theme = String(request.body.theme || "classic");
     const emailOptIn = request.body.emailOptIn ? 1 : 0;
 
-    await db.run("UPDATE users SET display_name = ? WHERE id = ?", [displayName, userId]);
+    await db.run("UPDATE users SET display_name = ? WHERE id = ?", [
+      displayName,
+      userId
+    ]);
+
     await db.run(
       "UPDATE settings SET status_message = ?, theme = ?, email_opt_in = ? WHERE user_id = ?",
       [statusMessage, theme, emailOptIn, userId]
@@ -211,8 +254,9 @@ async function createApp() {
     response.json({ ok: true });
   });
 
-  app.get("/api/settings/toggle-email", requireAuth, async (request, response) => {
-    const enabled = request.query.enabled === "1" ? 1 : 0;
+  app.post("/api/settings/toggle-email", requireAuth, async (request, response) => {
+    const enabled =
+      request.body.enabled === "1" || request.body.enabled === true ? 1 : 0;
 
     await db.run("UPDATE settings SET email_opt_in = ? WHERE user_id = ?", [
       enabled,
@@ -226,7 +270,7 @@ async function createApp() {
     });
   });
 
-  app.get("/api/admin/users", requireAuth, async (_request, response) => {
+  app.get("/api/admin/users", requireAuth, requireAdmin, async (_request, response) => {
     const users = await db.all(`
       SELECT
         users.id,
